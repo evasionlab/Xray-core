@@ -218,8 +218,11 @@ func (h *Handler) Init(config *Config, pm policy.Manager) error {
 	return nil
 }
 
-func (h *Handler) policy() policy.Session {
+func (h *Handler) policy(network net.Network) policy.Session {
 	p := h.policyManager.ForLevel(h.config.UserLevel)
+	if network == net.Network_UDP && h.config.UdpIdleTimeout > 0 {
+		p.Timeouts.ConnectionIdle = time.Duration(h.config.UdpIdleTimeout) * time.Second
+	}
 	return p
 }
 
@@ -383,7 +386,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		newCtx, newCancel = context.WithCancel(context.Background())
 	}
 
-	plcy := h.policy()
+	plcy := h.policy(destination.Network)
 	ctx, cancel := context.WithCancel(ctx)
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()

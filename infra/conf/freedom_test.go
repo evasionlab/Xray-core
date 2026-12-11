@@ -40,6 +40,11 @@ func TestFreedomConfig(t *testing.T) {
 			},
 		},
 		{
+			Input:  `{"udpIdleTimeout": 60}`,
+			Parser: loadJSON(creator),
+			Output: &freedom.Config{UdpIdleTimeout: 60},
+		},
+		{
 			Input: `{
 				"finalRules": [{
 					"action": "block",
