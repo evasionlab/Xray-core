@@ -21,6 +21,7 @@ type FreedomConfig struct {
 	DomainStrategy string                    `json:"domainStrategy"`
 	Redirect       string                    `json:"redirect"`
 	UserLevel      uint32                    `json:"userLevel"`
+	UDPIdleTimeout uint32                    `json:"udpIdleTimeout"`
 	Fragment       *Fragment                 `json:"fragment"`
 	Noise          *Noise                    `json:"noise"`
 	Noises         []*Noise                  `json:"noises"`
@@ -157,6 +158,7 @@ func (c *FreedomConfig) Build() (proto.Message, error) {
 	}
 
 	config.UserLevel = c.UserLevel
+	config.UdpIdleTimeout = c.UDPIdleTimeout
 
 	if len(c.Redirect) > 0 {
 		host, portStr, err := net.SplitHostPort(c.Redirect)

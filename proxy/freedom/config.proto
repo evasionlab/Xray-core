@@ -62,4 +62,6 @@ message Config {
   uint32 proxy_protocol = 6;
   repeated Noise noises = 7;
   repeated FinalRuleConfig final_rules = 8;
+  // Per-outbound UDP inactivity interval in seconds. Zero uses the user policy.
+  uint32 udp_idle_timeout = 9;
 }
