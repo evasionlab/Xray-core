@@ -21,6 +21,7 @@ func prefixCount(t *testing.T, stage, result string) int {
 	}
 	return n
 }
+
 func TestPrefixMetrics(t *testing.T) {
 	for _, tc := range []struct {
 		wire          []byte

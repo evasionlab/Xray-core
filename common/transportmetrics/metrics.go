@@ -39,8 +39,11 @@ var names = [...]string{
 	VLESSFirstRead: "vless_first_read", VLESSHeader: "vless_header",
 	VLESSFallback: "vless_fallback", VLESSDispatch: "vless_dispatch",
 }
-var results = [...]string{"ok", "timeout", "reset", "eof", "other"}
-var counts [len(names)][len(results)]atomic.Uint64
+
+var (
+	results = [...]string{"ok", "timeout", "reset", "eof", "other"}
+	counts  [len(names)][len(results)]atomic.Uint64
+)
 
 func result(err error) int {
 	if err == nil {
