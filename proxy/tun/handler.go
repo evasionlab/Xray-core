@@ -4,8 +4,13 @@ import (
 	"context"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
@@ -14,27 +19,79 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
+// FlowAdmission decides whether an incoming TUN flow may be dispatched.
+// Returning false closes the connection before routing.
+type FlowAdmission func(source, destination net.Destination) bool
+
 // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
 type Handler struct {
-	ctx             context.Context
-	config          *Config
-	stack           Stack
-	tun             Tun
-	policyManager   policy.Manager
+	// Each TUN dispatch inherits the handler lifetime under the instance root.
+	ctx    context.Context
+	cancel context.CancelFunc
+	config *Config
+	stack  Stack
+	tun    Tun
+
+	policyManager   *policy.Instance
 	dispatcher      routing.Dispatcher
 	tag             string
 	sniffingRequest session.SniffingRequest
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
+	flowAdmission   atomic.Pointer[FlowAdmission]
+}
+
+// SetFlowAdmission sets the admission callback for incoming flows on this TUN handler.
+// Pass nil to clear it.
+func (t *Handler) SetFlowAdmission(f FlowAdmission) {
+	if f == nil {
+		t.flowAdmission.Store(nil)
+		return
+	}
+	t.flowAdmission.Store(&f)
+}
+
+type tunUDPStatsWriter struct {
+	writer  buf.Writer
+	counter stats.Counter
+}
+
+func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	for len(mb) > 0 {
+		remaining, packet := buf.SplitFirst(mb)
+		packetSize := packet.Len()
+		if err := w.writer.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
+			buf.ReleaseMulti(remaining)
+			return err
+		}
+		w.counter.Add(int64(packetSize))
+		mb = remaining
+	}
+	return nil
+}
+
+// TCPWriter is the writing side of a TCP connection of the stack for the dispatcher. It has no Close: the outbound
+// closes its writer when the other side has no more to send, and the system may still be sending
+type TCPWriter struct {
+	Writer buf.Writer
+	// Counter counts what is written, if there is one
+	Counter stats.Counter
+}
+
+func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	size := mb.Len()
+	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+		return err
+	}
+	if w.Counter != nil {
+		w.Counter.Add(int64(size))
+	}
+	return nil
 }
 
 // ConnectionHandler interface with the only method that stack is going to push new connections to
@@ -47,40 +104,6 @@ var _ ConnectionHandler = (*Handler)(nil)
 
 // Handler implements common.Runnable
 var _ common.Runnable = (*Handler)(nil)
-
-// Init the Handler instance with necessary parameters
-func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routing.Dispatcher) error {
-	// Retrieve tag and sniffing config from context (set by AlwaysOnInboundHandler)
-	if inbound := session.InboundFromContext(ctx); inbound != nil {
-		t.tag = inbound.Tag
-	}
-	if content := session.ContentFromContext(ctx); content != nil {
-		t.sniffingRequest = content.SniffingRequest
-	}
-
-	t.ctx = core.ToBackgroundDetachedContext(ctx)
-	t.policyManager = pm
-	t.dispatcher = dispatcher
-
-	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + t.tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			t.uplinkCounter = c
-		}
-	}
-	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundDownlink {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + t.tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			t.downlinkCounter = c
-		}
-	}
-
-	return nil
-}
 
 func (t *Handler) Start() error {
 	tunName := t.config.Name
@@ -104,9 +127,10 @@ func (t *Handler) Start() error {
 			iface := updater.Get()
 			if iface == nil {
 				errors.LogInfo(context.Background(), "[tun] falied to set interface > iface == nil")
-				return nil
+				return errors.New("iface not found")
 			}
-			return c.Control(func(fd uintptr) {
+			var controlErr, sockErr error
+			controlErr = c.Control(func(fd uintptr) {
 				addrPort, _ := netip.ParseAddrPort(address)
 				// skip loopback
 				if addrPort.Addr().IsLoopback() || strings.HasPrefix(strings.ToLower(address), "localhost:") {
@@ -114,9 +138,13 @@ func (t *Handler) Start() error {
 				}
 				err := setinterface(network, address, fd, iface)
 				if err != nil {
-					errors.LogInfoInner(context.Background(), err, "[tun] falied to set interface")
+					sockErr = errors.New("[tun] falied to set interface").Base(err)
 				}
 			})
+			if sockErr != nil {
+				return sockErr
+			}
+			return controlErr
 		})
 	}
 
@@ -124,6 +152,7 @@ func (t *Handler) Start() error {
 
 	tunStackOptions := StackOptions{
 		Tun:         tunInterface,
+		MTU:         t.config.MTU,
 		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
 	}
 	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
@@ -146,6 +175,18 @@ func (t *Handler) Start() error {
 		return err
 	}
 
+	// Platform-specific system DNS takeover, where the platform implements it.
+	// Rather no TUN than one that the system DNS bypasses.
+	if c, ok := tunInterface.(interface {
+		ConfigureSystemDNS(context.Context, string) error
+	}); ok {
+		if err := c.ConfigureSystemDNS(t.ctx, t.tag); err != nil {
+			_ = tunStack.Close()
+			_ = tunInterface.Close()
+			return errors.New("unable to set the system DNS (remove autoSystemDnsToGateway to run without)").Base(err)
+		}
+	}
+
 	t.stack = tunStack
 	t.tun = tunInterface
 
@@ -159,25 +200,14 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 	// to close, send completion packets back to the network, and cleanup
 	defer conn.Close()
 
+	source := net.DestinationFromAddr(conn.RemoteAddr())
+	if admit := t.flowAdmission.Load(); admit != nil && !(*admit)(source, destination) {
+		return
+	}
+
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
 	ctx = c.ContextWithID(ctx, session.NewID())
-
-	// if the connection is already closed, conn.RemoteAddr() will be nil
-	// due to gvisor weird behavior
-	remote := conn.RemoteAddr()
-	if remote == nil {
-		errors.LogInfo(t.ctx, "dropped quickly closed connection")
-		return
-	}
-	source := net.DestinationFromAddr(remote)
-	if t.uplinkCounter != nil || t.downlinkCounter != nil {
-		conn = &stat.CounterConnection{
-			Connection:   conn,
-			ReadCounter:  t.uplinkCounter,
-			WriteCounter: t.downlinkCounter,
-		}
-	}
 
 	inbound := session.Inbound{
 		Name:          "tun",
@@ -203,9 +233,18 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 	})
 	errors.LogInfo(ctx, "processing from ", source, " to ", destination)
 
-	link := &transport.Link{
-		Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
-		Writer: buf.NewWriter(conn),
+	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
+	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
+	writer := buf.NewWriter(conn)
+	if destination.Network != net.Network_UDP {
+		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
+	} else if t.downlinkCounter != nil {
+		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
+	}
+
+	link := &buf.Link{
+		Reader: reader,
+		Writer: writer,
 	}
 	if err := t.dispatcher.DispatchLink(ctx, destination, link); err != nil {
 		errors.LogError(ctx, errors.New("connection closed").Base(err))
@@ -214,6 +253,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 
 // Close implements common.Closable.
 func (t *Handler) Close() error {
+	// cancel first so every dispatch in flight unwinds, then close the stack (resets TCP, ends UDP flows)
+	// and the tun
+	if t.cancel != nil {
+		t.cancel()
+	}
 	return errors.Combine(common.CloseIfExists(t.stack), common.CloseIfExists(t.tun))
 }
 
@@ -230,12 +274,17 @@ func (t *Handler) Process(ctx context.Context, network net.Network, conn stat.Co
 	return nil
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		t := &Handler{config: config.(*Config)}
-		err := core.RequireFeatures(ctx, func(pm policy.Manager, dispatcher routing.Dispatcher) error {
-			return t.Init(ctx, pm, dispatcher)
-		})
-		return t, err
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	t := &Handler{config: config}
+	t.tag = parent.Tag
+	t.sniffingRequest = parent.SniffingRequest
+	t.ctx, t.cancel = context.WithCancel(ctx)
+	t.policyManager = instance.Policy
+	t.dispatcher = instance.Dispatcher
+	t.uplinkCounter = parent.UplinkCounter
+	t.downlinkCounter = parent.DownlinkCounter
+
+	return t, nil
 }

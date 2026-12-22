@@ -39,19 +39,19 @@ jobs:
   check-proto:
     runs-on: [self-hosted, Linux, X64]
     if: github.ref == 'refs/heads/main' && ((github.event_name != 'pull_request') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))
+    permissions:
+      contents: read
     steps:
       - name: Checkout codebase
         uses: actions/checkout@v7
-      - name: Check Proto Version Header
-        run: |
-          head -n 4 core/config.pb.go > ref.txt
-          find . -name "*.pb.go" ! -name "*_grpc.pb.go" -print0 | while IFS= read -r -d '' file; do
-            if ! cmp -s ref.txt <(head -n 4 "$file"); then
-              echo "Error: Header mismatch in $file"
-              head -n 4 "$file"
-              exit 1
-            fi
-          done
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: false
+      - name: Check Protobuf
+        run: go run ./infra/vprotogen/main.go -mode check -pwd ./
 
   check-format:
     runs-on: [self-hosted, Linux, X64]
@@ -68,9 +68,7 @@ jobs:
           check-latest: true
           cache: false
       - name: Check Format
-        run: |
-          go install -v mvdan.cc/gofumpt@latest
-          go run ./infra/vformat/main.go -mode check -pwd ./
+        run: go run ./infra/vformat/main.go -mode check -pwd ./
 
   test:
     needs: check-assets
@@ -111,38 +109,6 @@ jobs:
         shell: bash
         run: echo "Native Windows/macOS checks are not run by Linux CI. No self-hosted Windows/macOS hosts are configured." >> "$GITHUB_STEP_SUMMARY"
 
-  # Infrastructure owns these availability variables; enable only after matching hosts exist.
-  test-native:
-    needs: check-assets
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && vars.CI_NATIVE_WINDOWS_ENABLED == 'true' && vars.CI_NATIVE_MACOS_ENABLED == 'true')
-    permissions:
-      contents: read
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows
-            runner: [self-hosted, Windows, X64]
-          - os: macos
-            runner: [self-hosted, macOS]
-    steps:
-      - name: Checkout codebase
-        uses: actions/checkout@v7
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          check-latest: true
-      - name: Restore Geodat Cache
-        uses: actions/cache/restore@v6
-        with:
-          path: resources
-          key: xray-geodat-
-          enableCrossOsArchive: true
-      - name: Test
-        run: go test -timeout 1h -v ./...
-
   runtime-interfaces:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64]
@@ -170,4 +136,4 @@ jobs:
       - name: Validate runtime interface and buffer contracts under races
         env:
           CGO_ENABLED: '1'
-        run: go test -count=1 -race ./features/routing ./proxy/vless/inbound ./proxy/trojan ./common/buf ./common/mux ./transport/pipe ./proxy/freedom ./proxy/vless/encoding
+        run: go test -count=1 -race ./app/routing ./proxy/vless/inbound ./proxy/trojan ./common/buf ./proxy/vless/multiplex ./common/pipe ./proxy/freedom ./proxy/vless/encoding

@@ -8,6 +8,7 @@ option java_multiple_files = true;
 
 import "common/protocol/user.proto";
 import "common/protocol/server_spec.proto";
+import "proxy/vless/account.proto";
 
 message Account {
   string password = 1;
@@ -24,6 +25,7 @@ message Fallback {
 
 message ClientConfig {
   xray.common.protocol.ServerEndpoint server = 1;
+  xray.proxy.vless.Multiplex multiplex = 2;
 }
 
 message ServerConfig {

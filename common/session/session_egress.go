@@ -28,12 +28,8 @@ func (o *Outbound) SetEgressSource(source net.Destination) {
 		return
 	}
 	o.egressSourceMu.Lock()
-	o.EgressSource = source
-	callback := o.OnEgressSource
+	o.egressSource = source
 	o.egressSourceMu.Unlock()
-	if callback != nil {
-		callback(source)
-	}
 }
 
 func (o *Outbound) SetEgressSourceFromAddr(addr gonet.Addr) {
@@ -50,7 +46,7 @@ func (o *Outbound) EgressSourceSnapshot() net.Destination {
 	}
 	o.egressSourceMu.RLock()
 	defer o.egressSourceMu.RUnlock()
-	return o.EgressSource
+	return o.egressSource
 }
 
 func SetOutboundEgressSource(outbounds []*Outbound, source net.Destination) {

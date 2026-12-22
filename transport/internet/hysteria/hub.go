@@ -17,6 +17,7 @@ import (
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -30,6 +31,7 @@ import (
 type httpHandler struct {
 	sync.Mutex
 
+	ctx         context.Context
 	validator   *account.Validator
 	config      *Config
 	masqHandler http.Handler
@@ -55,7 +57,8 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 
 		auth := r.Header.Get(RequestHeaderAuth)
-		down, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		remote_rx, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		tx := h.quicParams.BrutalUp
 
 		var user *protocol.MemoryUser
 		var ok bool
@@ -82,10 +85,13 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			case "bbr":
 				congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 			case "", "brutal":
-				if quicParams.BrutalUp == 0 || down == 0 {
+				if remote_rx == 0 {
 					congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 				} else {
-					congestion.UseBrutal(conn, min(quicParams.BrutalUp, down), quicParams.BrutalDisableLossCompensation)
+					if tx > 0 {
+						remote_rx = min(remote_rx, tx)
+					}
+					congestion.UseBrutal(conn, remote_rx, quicParams.BrutalDisableLossCompensation)
 				}
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
@@ -95,12 +101,12 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 			if h.validator != nil {
 				udpSM := &udpSessionManager{
+					ctx:  ContextWithUser(h.ctx, h.user),
 					conn: h.conn,
 					m:    make(map[uint32]*InterConn),
 
 					addConn:        h.addConn,
 					udpIdleTimeout: time.Duration(h.config.UdpIdleTimeout) * time.Second,
-					user:           h.user,
 				}
 				go udpSM.clean()
 				go udpSM.run()
@@ -124,10 +130,13 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+	if err != nil {
+		return false, nil
+	}
 	h.Lock()
-	authenticated, user := h.auth, h.user
+	auth, user := h.auth, h.user
 	h.Unlock()
-	if err != nil || !authenticated || (user != nil && !user.Account.(*account.MemoryAccount).IsCurrent()) {
+	if !auth || (user != nil && !user.Account.(*account.MemoryAccount).IsCurrent()) {
 		return false, nil
 	}
 
@@ -137,12 +146,12 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			return false, err
 		}
 
-		h.addConn(&interConn{
+		h.addConn(ContextWithUser(h.ctx, user), &interConn{
 			stream: stream,
 			local:  h.conn.LocalAddr(),
 			remote: h.conn.RemoteAddr(),
 
-			user: user,
+			lock: make(chan struct{}, 1),
 		})
 		return true, nil
 	default:
@@ -151,6 +160,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 }
 
 type Listener struct {
+	ctx         context.Context
 	validator   *account.Validator
 	config      *Config
 	masqHandler http.Handler
@@ -163,7 +173,10 @@ type Listener struct {
 }
 
 func (l *Listener) handleClient(conn *quic.Conn) {
+	clientCtx, cancel := xctx.ContextWithParents(l.ctx, conn.Context())
+	defer cancel()
 	handler := &httpHandler{
+		ctx:         clientCtx,
 		validator:   l.validator,
 		config:      l.config,
 		masqHandler: l.masqHandler,
@@ -177,15 +190,15 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 	}
 	err := h3s.ServeQUICConn(conn)
 	_ = conn.CloseWithError(closeErrCodeOK, "")
-	errors.LogDebug(context.Background(), conn.RemoteAddr(), " ServeQUICConn exited with ", err)
+	errors.LogDebug(clientCtx, conn.RemoteAddr(), " ServeQUICConn exited with ", err)
 }
 
 func (l *Listener) keepAccepting() {
 	for {
-		conn, err := l.listener.Accept(context.Background())
+		conn, err := l.listener.Accept(l.ctx)
 		if err != nil {
-			if err != quic.ErrServerClosed {
-				errors.LogErrorInner(context.Background(), err, "failed to serve hysteria")
+			if err != quic.ErrServerClosed && l.ctx.Err() == nil {
+				errors.LogErrorInner(l.ctx, err, "failed to serve hysteria")
 			}
 			break
 		}
@@ -240,8 +253,8 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 				transport.TLSClientConfig.InsecureSkipVerify = true
 			}
 		case "", "unix":
-			u = &url.URL{Scheme: "http", Host: "localhost"}
 			path := u.Path
+			u = &url.URL{Scheme: "http", Host: "localhost"}
 			dialer := &net.Dialer{Timeout: 30 * time.Second}
 			transport = transport.Clone()
 			transport.Proxy = nil
@@ -266,7 +279,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 			Transport:  transport,
 			BufferPool: newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				errors.LogErrorInner(context.Background(), err, "HTTP reverse proxy error")
+				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")
 				w.WriteHeader(http.StatusBadGateway)
 			},
 		}
@@ -290,7 +303,6 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	if quicParams == nil {
 		quicParams = &internet.QuicParams{
 			BbrProfile: string(bbr.ProfileStandard),
-			UdpHop:     &internet.UdpHop{},
 		}
 	}
 
@@ -326,18 +338,9 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		quicConfig.MaxIncomingStreams = 1024
 	}
 
-	pktConn, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings)
+	pktConn, err := streamSettings.FinalMask.ListenUDP(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	if err != nil {
 		return nil, err
-	}
-
-	if streamSettings.UdpmaskManager != nil {
-		newConn, err := streamSettings.UdpmaskManager.WrapPacketConnServer(pktConn)
-		if err != nil {
-			pktConn.Close()
-			return nil, errors.New("mask err").Base(err)
-		}
-		pktConn = newConn
 	}
 
 	var k *quic.StatelessResetKey
@@ -356,6 +359,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	}
 
 	l := &Listener{
+		ctx:         ctx,
 		validator:   validator,
 		config:      config,
 		masqHandler: masqHandler,
@@ -370,10 +374,6 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	go l.keepAccepting()
 
 	return l, nil
-}
-
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, Listen))
 }
 
 const (

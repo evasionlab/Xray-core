@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -20,30 +21,7 @@ import (
 
 	goreality "github.com/xtls/reality"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
 )
-
-type handshakePolicy struct{ timeout time.Duration }
-
-func (*handshakePolicy) Type() interface{}        { return policy.ManagerType() }
-func (*handshakePolicy) Start() error             { return nil }
-func (*handshakePolicy) Close() error             { return nil }
-func (*handshakePolicy) ForSystem() policy.System { return policy.System{} }
-func (p *handshakePolicy) ForLevel(uint32) policy.Session {
-	s := policy.SessionDefault()
-	s.Timeouts.Handshake = p.timeout
-	return s
-}
-
-func policyContext(t *testing.T, timeout time.Duration) context.Context {
-	t.Helper()
-	instance := new(core.Instance)
-	if err := instance.AddFeature(&handshakePolicy{timeout}); err != nil {
-		t.Fatal(err)
-	}
-	return context.WithValue(context.Background(), core.XrayKey(1), instance)
-}
 
 func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
@@ -86,8 +64,8 @@ func TestServerBoundsSilentAndPartialClientHelloBeforeDial(t *testing.T) {
 				return nil, errors.New("unexpected camouflage dial")
 			}}
 			done := make(chan error, 1)
-			ctx := policyContext(t, 100*time.Millisecond)
-			go func() { _, err := ServerWithContext(ctx, server, config); done <- err }()
+			timeout := 100 * time.Millisecond
+			go func() { _, err := ServerWithHandshakeBudget(t.Context(), server, config, timeout); done <- err }()
 			if len(prefix) > 0 {
 				if _, err := client.Write(prefix); err != nil {
 					t.Fatal(err)
@@ -167,15 +145,18 @@ func testTLSBackend(t *testing.T) (string, *ecdh.PrivateKey) {
 }
 
 func serverConfig(address string, private *ecdh.PrivateKey) *goreality.Config {
-	return &goreality.Config{Type: "tcp", Dest: address, DialContext: (&net.Dialer{}).DialContext, PrivateKey: private.Bytes(), ServerNames: map[string]bool{"fallback.test": true}, ShortIds: map[[8]byte]bool{{}: true}, SessionTicketsDisabled: true}
+	return &goreality.Config{Type: "tcp", Dest: address, DialContext: (&net.Dialer{}).DialContext, PrivateKey: private, ServerNames: map[string]bool{"fallback.test": true}, ShortIds: map[[8]byte]bool{{}: true}, SessionTicketsDisabled: true}
 }
 
 func TestServerPreservesLongLivedTLSFallback(t *testing.T) {
 	address, private := testTLSBackend(t)
 	client, server := tcpPair(t)
-	ctx := policyContext(t, 150*time.Millisecond)
+	timeout := 150 * time.Millisecond
 	done := make(chan error, 1)
-	go func() { _, err := ServerWithContext(ctx, server, serverConfig(address, private)); done <- err }()
+	go func() {
+		_, err := ServerWithHandshakeBudget(t.Context(), server, serverConfig(address, private), timeout)
+		done <- err
+	}()
 	c := tls.Client(client, &tls.Config{ServerName: "fallback.test", InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13})
 	if err := c.Handshake(); err != nil {
 		t.Fatal(err)
@@ -209,10 +190,10 @@ func TestServerPreservesAuthenticatedREALITYAfterBudget(t *testing.T) {
 		t.Cleanup(func() { goreality.GlobalPostHandshakeRecordsLens.Delete(key) })
 	}
 	client, server := tcpPair(t)
-	serverCtx := policyContext(t, 500*time.Millisecond)
+	timeout := 500 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		c, err := ServerWithContext(serverCtx, server, cfg)
+		c, err := ServerWithHandshakeBudget(t.Context(), server, cfg, timeout)
 		if err != nil {
 			done <- err
 			return
@@ -263,8 +244,8 @@ func TestServerBoundsCamouflageDialByRemainingBudget(t *testing.T) {
 		return nil, ctx.Err()
 	}}
 	done := make(chan error, 1)
-	ctx := policyContext(t, 150*time.Millisecond)
-	go func() { _, err := ServerWithContext(ctx, server, cfg); done <- err }()
+	timeout := 150 * time.Millisecond
+	go func() { _, err := ServerWithHandshakeBudget(t.Context(), server, cfg, timeout); done <- err }()
 	time.Sleep(50 * time.Millisecond)
 	if _, err := client.Write(record([]byte{1, 0, 0, 0})); err != nil {
 		t.Fatal(err)
@@ -285,11 +266,15 @@ func TestServerBoundsCamouflageDialByRemainingBudget(t *testing.T) {
 func TestConfigWithDialBudgetPreservesREALITYConfiguration(t *testing.T) {
 	_, key := testTLSBackend(t)
 	original := serverConfig("camouflage.test:443", key)
-	original.Mldsa65Key = []byte("immutable-mldsa-key")
+	mlKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.Mldsa65Key = mlKey
 	original.LimitFallbackUpload = goreality.LimitFallback{AfterBytes: 64, BytesPerSec: 128, BurstBytesPerSec: 256}
 	original.LimitFallbackDownload = goreality.LimitFallback{AfterBytes: 128, BytesPerSec: 256, BurstBytesPerSec: 512}
 	clone := configWithDialBudget(context.Background(), original, time.Now().Add(time.Second))
-	if clone == original || clone.Dest != original.Dest || clone.Type != original.Type || !bytes.Equal(clone.PrivateKey, original.PrivateKey) || !bytes.Equal(clone.Mldsa65Key, original.Mldsa65Key) || !clone.ServerNames["fallback.test"] || !clone.ShortIds[[8]byte{}] || clone.LimitFallbackUpload != original.LimitFallbackUpload || clone.LimitFallbackDownload != original.LimitFallbackDownload {
+	if clone == original || clone.Dest != original.Dest || clone.Type != original.Type || clone.PrivateKey != original.PrivateKey || clone.Mldsa65Key != original.Mldsa65Key || !clone.ServerNames["fallback.test"] || !clone.ShortIds[[8]byte{}] || clone.LimitFallbackUpload != original.LimitFallbackUpload || clone.LimitFallbackDownload != original.LimitFallbackDownload {
 		t.Fatal("per-connection configuration lost REALITY authority or fallback settings")
 	}
 }

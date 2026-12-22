@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -125,14 +125,14 @@ func TestStreamWorkerLifecycleOwnsExactProcessLifetime(t *testing.T) {
 					}
 					return nil
 				}}
-				if network == net.Network_TCP {
-					worker := tcpWorker{ctx: parent, address: net.LocalHostIP, port: 10443, tag: "managed", proxy: p, lifecycle: lifecycle}
-					worker.callback(conn)
-				} else {
-					worker := dsWorker{ctx: parent, address: net.DomainAddress("/tmp/core-lifecycle-local"), tag: "managed", proxy: p, lifecycle: lifecycle}
-					worker.callback(conn)
-				}
+				handler := &AlwaysOnInboundHandler{Tag: "managed", Proxy: p, lifecycle: lifecycle}
+				worker := inboundWorker{gateway: net.Destination{Network: network, Address: net.LocalHostIP, Port: 10443}, handler: handler}
+				worker.handle(parent, conn)
 				wantProcess, wantBegin, wantEnd := 1, 1, 1
+				// The native worker drops connections canceled before Process.
+				if outcome == "cancel" {
+					wantProcess, wantBegin, wantEnd = 0, 0, 0
+				}
 				if outcome == "invalid-context" || outcome == "invalid-end" {
 					wantProcess = 0
 				}

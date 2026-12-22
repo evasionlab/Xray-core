@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 func newV2Matcher(t *testing.T, config *AsyncDnsRouteConfig) *AsyncDNSRouteMatcher {
@@ -175,6 +177,48 @@ func TestAsyncDNSRouteBudgetSharedByRules(t *testing.T) {
 	route, err = r.PickRoute(swrContext("aggregate.example"))
 	if err != nil || route.GetOutboundTag() != "ru2" {
 		t.Fatal("late answer not available to next connection")
+	}
+}
+
+// Probe the route and the native resolver without relying on wall-clock timing.
+type asyncDNSWaitProbe struct {
+	passes            int
+	now               time.Time
+	deadline          time.Time
+	connection, query context.Context
+}
+
+func (p *asyncDNSWaitProbe) Apply(ctx routing.Context) bool {
+	p.deadline, p.connection = asyncDNSWaitDeadline(ctx, p.now.Add(time.Duration(p.passes)*time.Second), 25*time.Millisecond)
+	p.passes++
+	return len(ctx.GetTargetIPs()) > 0
+}
+
+func (p *asyncDNSWaitProbe) LookupIP(ctx context.Context, _ string, _ dns.IPOption) ([]net.IP, uint32, error) {
+	p.query = ctx
+	return []net.IP{net.LocalHostIP.IP()}, 60, nil
+}
+
+func TestAsyncDNSWaitPreservesNativeDNSConnectionAndBudget(t *testing.T) {
+	for _, strategy := range []Config_DomainStrategy{Config_IpOnDemand, Config_IpIfNonMatch} {
+		t.Run(strategy.String(), func(t *testing.T) {
+			routeCtx := swrContext("aggregate.example")
+			probe := &asyncDNSWaitProbe{now: time.Now()}
+			r := &Router{ctx: context.Background(), dns: probe, domainStrategy: strategy}
+			r.rules.Store(&[]*Rule{{Condition: probe, Tag: "resolved"}})
+			if _, err := r.PickRoute(routeCtx); err != nil {
+				t.Fatal(err)
+			}
+			if probe.query != routeCtx.Ctx || probe.connection != routeCtx.Ctx {
+				t.Fatal("routing lost the connection context during DNS resolution")
+			}
+			if strategy == Config_IpIfNonMatch && probe.passes != 2 {
+				t.Fatalf("expected a second DNS pass, got %d", probe.passes)
+			}
+			if !probe.deadline.Equal(probe.now.Add(25 * time.Millisecond)) {
+				t.Fatal("DNS resolution restarted the aggregate wait budget")
+			}
+		})
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
+
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
@@ -65,7 +65,7 @@ func TestREALITYCoreWorkerUsesConfiguredHandshakeBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	configured := server.GetFeature(policy.ManagerType()).(policy.Manager).ForLevel(0).Timeouts
+	configured := server.Policy.ForLevel(0).Timeouts
 	if configured.Handshake != 4*time.Second || configured.ConnectionIdle != 1800*time.Second {
 		t.Fatalf("fixture lost configured admission/idle policy: %+v", configured)
 	}

@@ -10,25 +10,11 @@ import (
 
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/transportmetrics"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
 )
 
-// ServerWithContext applies the existing unauthenticated session handshake budget
-// before REALITY allocates a camouflage connection. The user level is not known
-// until authentication, so the same level-zero policy used before VLESS decoding
-// applies here.
-func ServerWithContext(ctx context.Context, c net.Conn, config *goreality.Config) (net.Conn, error) {
-	timeout := policy.SessionDefault().Timeouts.Handshake
-	if instance := core.FromContext(ctx); instance != nil {
-		if manager, ok := instance.GetFeature(policy.ManagerType()).(policy.Manager); ok {
-			timeout = manager.ForLevel(0).Timeouts.Handshake
-		}
-	}
-	return serverWithHandshakeBudget(ctx, c, config, timeout)
-}
-
-func serverWithHandshakeBudget(ctx context.Context, c net.Conn, config *goreality.Config, timeout time.Duration) (net.Conn, error) {
+// ServerWithHandshakeBudget applies the listener's level-zero handshake timeout
+// before allocating a connection to the fallback destination.
+func ServerWithHandshakeBudget(ctx context.Context, c net.Conn, config *goreality.Config, timeout time.Duration) (net.Conn, error) {
 	transportmetrics.RealityStarted.Record(nil)
 	deadline := time.Now().Add(timeout)
 	if err := c.SetReadDeadline(deadline); err != nil {
@@ -49,20 +35,17 @@ func serverWithHandshakeBudget(ctx context.Context, c net.Conn, config *gorealit
 		return nil, err
 	}
 	connectionConfig := configWithDialBudget(ctx, config, deadline)
-	realityConn, err := goreality.Server(ctx, &prefetchedConn{Conn: c, prefix: prefix}, connectionConfig)
+	realityConn, err := Server(ctx, &prefetchedConn{Conn: c, prefix: prefix}, connectionConfig)
 	transportmetrics.RealityReturned.Record(err)
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{Conn: realityConn}, nil
+	return realityConn, nil
 }
 
 // Clone through the library to avoid copying its session-ticket mutex/state.
-// This pinned REALITY version's Clone omits its ML-DSA key, so retain that
-// immutable configuration field explicitly as well.
 func configWithDialBudget(ctx context.Context, config *goreality.Config, deadline time.Time) *goreality.Config {
 	connectionConfig := config.Clone()
-	connectionConfig.Mldsa65Key = config.Mldsa65Key
 	connectionConfig.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
 		dialContext, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
