@@ -252,6 +252,15 @@ type testXUDPOwner string
 
 func (k testXUDPOwner) XUDPRouteOwner(context.Context) (any, error) { return k, nil }
 
+type xudpRebindTestKey struct{}
+
+func (k testXUDPOwner) RebindXUDP(ctx context.Context, flow buf.Reader) error {
+	if check, ok := ctx.Value(xudpRebindTestKey{}).(func(buf.Reader) error); ok {
+		return check(flow)
+	}
+	return nil
+}
+
 func TestXUDPGuardChecksBeforeTakeover(t *testing.T) {
 	id := [8]byte{9, 7, 6, 5}
 	cleanupRoute(t, id)
@@ -267,6 +276,24 @@ func TestXUDPGuardChecksBeforeTakeover(t *testing.T) {
 	for _, ctx := range []context.Context{WithXUDPOwner(t.Context(), testXUDPOwner("other")), t.Context()} {
 		if err := xudpTestWorker(t, routes).handleStatusNew(ctx, &meta, testPacket('b')); err == nil {
 			t.Fatal("foreign owner accepted")
+		}
+	}
+	denied := context.WithValue(owner, xudpRebindTestKey{}, func(flow buf.Reader) error {
+		if flow != route.link.Reader {
+			return context.DeadlineExceeded
+		}
+		return context.Canceled
+	})
+	if err := xudpTestWorker(t, routes).handleStatusNew(denied, &meta, testPacket('b')); err != context.Canceled {
+		t.Fatal("failed handoff changed route", err)
+	}
+	called := false
+	rebind := context.WithValue(owner, xudpRebindTestKey{}, func(buf.Reader) error { called = true; return nil })
+	closed := xudpTestWorker(t, routes)
+	closed.Close()
+	for _, w := range []*ServerWorker{closed, first} {
+		if err := w.handleStatusNew(rebind, &meta, testPacket('b')); err == nil || called {
+			t.Fatal("unavailable slot took over accounting")
 		}
 	}
 	first.RLock()

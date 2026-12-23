@@ -22,6 +22,15 @@ import (
 type XUDPOwner interface {
 	XUDPRouteOwner(context.Context) (any, error)
 }
+
+// XUDPRebinder is an optional capability on a comparable route owner key.
+// RebindXUDP runs before takeover and payload admission, with the manager
+// flow and incoming carrier locked. The reader is an identity only. Implementations must not
+// perform I/O, touch the flow, or acquire locks held while calling into mux.
+type XUDPRebinder interface {
+	RebindXUDP(context.Context, buf.Reader) error
+}
+
 type xudpOwnerKey struct{}
 
 func WithXUDPOwner(ctx context.Context, policy XUDPOwner) context.Context {
@@ -319,7 +328,6 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
 				return nil
 			}
-			previous.closeLocked(x, true, true, "active")
 			previous.parent.Unlock()
 		}
 		w.Lock()
@@ -330,12 +338,31 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 			buf.ReleaseMulti(data)
 			return errors.New("failed to add new session")
 		}
+		if !fresh {
+			if rebinder, ok := owner.(XUDPRebinder); ok {
+				if err := rebinder.RebindXUDP(ctx, x); err != nil {
+					w.Unlock()
+					x.access.Unlock()
+					XUDPManager.Unlock()
+					buf.ReleaseMulti(data)
+					return err
+				}
+			}
+		}
 		s := &Session{
 			parent: w.carrier, ID: meta.SessionID, phase: outputStarting,
 			target: net.Destination{Network: net.Network_UDP}, flow: x,
 		}
 		w.invalidateUnknownLocked(s.ID)
 		w.sessions[s.ID] = s
+		// Commit the incoming slot first. Release it before touching the
+		// previous carrier; the flow lock still serializes both bindings.
+		w.Unlock()
+		if previous := x.binding; previous != nil {
+			previous.parent.Lock()
+			previous.closeLocked(x, true, true, "active")
+			previous.parent.Unlock()
+		}
 		// Guarded dispatchers share a route across carriers, but not across
 		// expiry or revoke. Keep that cancellation visible to the outbound.
 		if fresh && owner != nil {
@@ -345,6 +372,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		XUDPManager.Map[meta.GlobalID] = x
 		x.binding, x.Expire = s, time.Time{}
 		detach := x.telemetry.detach
+		w.Lock()
 		w.scheduleLocked(s)
 		w.Unlock()
 		x.access.Unlock()

@@ -49,6 +49,9 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	previous := w.sessions[meta.SessionID]
 	w.RUnlock()
 	if previous != nil {
+		if meta.GlobalID != [8]byte{} && ctx.Value(xudpOwnerKey{}) != nil {
+			return errors.New("XUDP session ID already in use")
+		}
 		previous.abort("local")
 	}
 	ctx = session.SubContextFromMuxInbound(ctx)
