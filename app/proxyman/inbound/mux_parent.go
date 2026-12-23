@@ -14,6 +14,9 @@ import (
 type muxParent struct{ routing.Dispatcher }
 
 func (m muxParent) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
+	if policy, ok := m.Dispatcher.(multiplex.XUDPOwner); ok {
+		ctx = multiplex.WithXUDPOwner(ctx, policy)
+	}
 	worker := multiplex.NewServerWorker(ctx, m.Dispatcher.DispatchLink, link)
 	<-worker.WaitClosed()
 	return nil

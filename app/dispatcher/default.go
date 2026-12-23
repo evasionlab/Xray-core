@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/router"
 	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -94,10 +95,15 @@ func (r *cachedReader) Interrupt() {
 	common.Interrupt(r.reader)
 }
 
+// RoutePicker lets an embedded dispatcher gate route lookup during a durable update.
+type RoutePicker interface {
+	PickRoute(routing.Context) (routing.Route, error)
+}
+
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm    outbound.Manager
-	router *router.Router
+	router RoutePicker
 	policy *policy.Instance
 	stats  *stats.Instance
 	fdns   dns.FakeDNSEngine
@@ -105,6 +111,11 @@ type DefaultDispatcher struct {
 
 // Init initializes DefaultDispatcher.
 func (d *DefaultDispatcher) Init(om outbound.Manager, router *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
+	d.InitWithRouter(om, router, pm, sm, fakeDNS)
+}
+
+// InitWithRouter uses the supplied route picker for every new dispatch.
+func (d *DefaultDispatcher) InitWithRouter(om outbound.Manager, router RoutePicker, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
 	d.router = router
 	d.policy = pm
@@ -390,6 +401,13 @@ func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, me
 				cacheDeadline -= cachingTimeElapsed
 
 				if !payload.IsEmpty() {
+					// An opt-in datagram guard can disambiguate a TURN/RTP
+					// packet that would otherwise classify the whole flow as uTP.
+					if network == net.Network_UDP {
+						if guard, ok := cReader.reader.(interface{ IsTURNRTP([]byte) bool }); ok && guard.IsTURNRTP(payload.Bytes()) {
+							return nil, common.ErrNoClue
+						}
+					}
 					result, err := sniffer.Sniff(ctx, payload.Bytes(), network)
 					switch err {
 					case common.ErrNoClue: // No Clue: protocol not matches, and sniffer cannot determine whether there will be a match or not

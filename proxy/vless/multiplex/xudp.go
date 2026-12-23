@@ -16,6 +16,18 @@ import (
 	"github.com/xtls/xray-core/common/udpdiag"
 )
 
+// XUDPOwner optionally binds persistent routes to an authenticated scope.
+// Return an immutable comparable key, nil for a carrier-local flow, or an
+// error to deny admission. Dispatchers without this hook retain native XUDP.
+type XUDPOwner interface {
+	XUDPRouteOwner(context.Context) (any, error)
+}
+type xudpOwnerKey struct{}
+
+func WithXUDPOwner(ctx context.Context, policy XUDPOwner) context.Context {
+	return context.WithValue(ctx, xudpOwnerKey{}, policy)
+}
+
 // inboundFlow owns native route input and persistent binding state. Its response
 // packet response mailbox retains native bytes until the physical sender claims them.
 // Locks nest association map -> flow -> one carrier; I/O is outside them.
@@ -33,8 +45,13 @@ type inboundFlow struct {
 	telemetry                 *xudpTelemetry
 	dispatchCounter           *atomic.Uint64
 	GlobalID                  [8]byte
+	owner                     any // immutable, compared before touching the previous binding
+	cancelRoute               context.CancelFunc
 	Expire                    time.Time
 }
+
+// XUDPRouteOwned distinguishes guarded routes from ordinary mux and unguarded XUDP.
+func (x *inboundFlow) XUDPRouteOwned() bool { return x.owner != nil }
 
 func newInboundFlow(ctx context.Context, id [8]byte) *inboundFlow {
 	x := &inboundFlow{limit: policy.BufferPolicyFromContext(ctx).PerConnection, GlobalID: id}
@@ -136,6 +153,15 @@ func (x *inboundFlow) Interrupt() {
 	x.request = buf.ReleaseMulti(x.request)
 	x.requestWake.Broadcast()
 	x.access.Unlock()
+	// A fenced owner must not block a later epoch until the idle sweep.
+	if x.cancelRoute != nil {
+		x.cancelRoute()
+		XUDPManager.Lock()
+		if XUDPManager.Map[x.GlobalID] == x {
+			delete(XUDPManager.Map, x.GlobalID)
+		}
+		XUDPManager.Unlock()
+	}
 }
 
 type flowOutput struct{ *inboundFlow }
@@ -165,6 +191,9 @@ func (x *inboundFlow) finish(abort bool) {
 }
 
 func (x *inboundFlow) expire() {
+	if x.cancelRoute != nil {
+		x.cancelRoute()
+	}
 	x.access.Lock()
 	if x.requestErr == nil {
 		x.requestErr = io.EOF
@@ -258,7 +287,7 @@ func (c *carrier) responseTurn(id uint16, s *Session) (buf.MultiBuffer, bool) {
 	return data, false
 }
 
-func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
+func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader, owner any) error {
 	data, err := readPacket(reader, meta.Target)
 	if err != nil {
 		return err
@@ -270,8 +299,13 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		fresh := x == nil
 		if fresh {
 			x = newInboundFlow(ctx, meta.GlobalID)
+			x.owner = owner
 			x.telemetry = &xudpTelemetry{initial3478: meta.Target.Port == 3478}
 			x.dispatchCounter = &xudpEvents.created
+		} else if x.owner != owner {
+			XUDPManager.Unlock()
+			buf.ReleaseMulti(data)
+			return errors.New("XUDP owner mismatch")
 		}
 		x.access.Lock()
 		if previous := x.binding; previous != nil {
@@ -302,6 +336,12 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		}
 		w.invalidateUnknownLocked(s.ID)
 		w.sessions[s.ID] = s
+		// Guarded dispatchers share a route across carriers, but not across
+		// expiry or revoke. Keep that cancellation visible to the outbound.
+		if fresh && owner != nil {
+			ctx, x.cancelRoute = context.WithCancel(context.WithoutCancel(ctx))
+			ctx = session.ContextWithTimeoutOnly(ctx, false)
+		}
 		XUDPManager.Map[meta.GlobalID] = x
 		x.binding, x.Expire = s, time.Time{}
 		detach := x.telemetry.detach

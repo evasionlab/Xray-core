@@ -2,6 +2,7 @@ package multiplex
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -75,7 +76,20 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 
 	if meta.GlobalID != [8]byte{} {
-		return w.bindXUDP(ctx, meta, reader)
+		policy, guarded := ctx.Value(xudpOwnerKey{}).(XUDPOwner)
+		if !guarded {
+			return w.bindXUDP(ctx, meta, reader, nil)
+		}
+		owner, err := policy.XUDPRouteOwner(ctx)
+		if err != nil {
+			return err
+		}
+		if owner != nil {
+			if !reflect.ValueOf(owner).Comparable() {
+				return errors.New("invalid XUDP owner")
+			}
+			return w.bindXUDP(ctx, meta, reader, owner)
+		}
 	}
 
 	s := &Session{

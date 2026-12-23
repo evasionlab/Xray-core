@@ -110,7 +110,7 @@ jobs:
         run: echo "Native Windows/macOS checks are not run by Linux CI. No self-hosted Windows/macOS hosts are configured." >> "$GITHUB_STEP_SUMMARY"
 
   runtime-interfaces:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     permissions:
@@ -136,4 +136,4 @@ jobs:
       - name: Validate runtime interface and buffer contracts under races
         env:
           CGO_ENABLED: '1'
-        run: go test -count=1 -race ./app/routing ./proxy/vless/inbound ./proxy/trojan ./common/buf ./proxy/vless/multiplex ./common/pipe ./proxy/freedom ./proxy/vless/encoding
+        run: go test -count=1 -race ./app/dispatcher ./common/errors ./app/routing ./proxy/vless/inbound ./proxy/trojan ./common/buf ./proxy/vless/multiplex ./common/pipe ./proxy/freedom ./proxy/vless/encoding

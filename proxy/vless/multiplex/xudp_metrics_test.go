@@ -247,3 +247,50 @@ func TestXUDPVoiceSurvivesSiblingFailure(t *testing.T) {
 		t.Fatalf("TURN/RTP relay lost after sibling failure: %v", err)
 	}
 }
+
+type testXUDPOwner string
+
+func (k testXUDPOwner) XUDPRouteOwner(context.Context) (any, error) { return k, nil }
+
+func TestXUDPGuardChecksBeforeTakeover(t *testing.T) {
+	id := [8]byte{9, 7, 6, 5}
+	cleanupRoute(t, id)
+	routes := make(chan testRoute, 4)
+	meta := FrameMetadata{GlobalID: id, Target: net.UDPDestination(net.LocalHostIP, 3478), SessionID: 1, Option: OptionData}
+	owner := WithXUDPOwner(t.Context(), testXUDPOwner("first"))
+	first := xudpTestWorker(t, routes)
+	if err := first.handleStatusNew(owner, &meta, testPacket('a')); err != nil {
+		t.Fatal(err)
+	}
+	route := readRoute(t, routes)
+	checkPacket(t, route, "a", meta.Target)
+	for _, ctx := range []context.Context{WithXUDPOwner(t.Context(), testXUDPOwner("other")), t.Context()} {
+		if err := xudpTestWorker(t, routes).handleStatusNew(ctx, &meta, testPacket('b')); err == nil {
+			t.Fatal("foreign owner accepted")
+		}
+	}
+	first.RLock()
+	current := first.sessions[meta.SessionID]
+	first.RUnlock()
+	if current == nil || current.phase != outputOpen {
+		t.Fatal("foreign takeover detached original binding")
+	}
+	next := xudpTestWorker(t, routes)
+	if err := next.handleStatusNew(owner, &meta, testPacket('c')); err != nil {
+		t.Fatal(err)
+	}
+	checkPacket(t, route, "c", meta.Target)
+
+	if err := next.readFrame(owner, &FrameMetadata{SessionStatus: SessionStatusEnd, SessionID: 1}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if route.ctx.Err() != nil {
+		t.Fatal("detaching a carrier cancelled the route")
+	}
+	sweepXUDP(time.Now().Add(2 * time.Minute))
+	select {
+	case <-route.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expired guarded route was not cancelled")
+	}
+}
