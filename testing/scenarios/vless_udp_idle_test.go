@@ -99,8 +99,8 @@ func TestVLESSXUDPQUICResumesAfterFreedomIdle(t *testing.T) {
 	}`, serverPort, user.String()))
 	startCore(fmt.Sprintf(`{
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1","port":%d,"network":"udp"}}],
-		"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"%s","encryption":"none"}]}]},
-			"mux":{"enabled":true,"concurrency":-1,"xudpConcurrency":8,"xudpProxyUDP443":"allow"}}]
+		"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":%d,"id":"%s","encryption":"none",
+			"multiplex":{"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}}}]
 	}`, clientPort, targetPort, serverPort, user.String()))
 
 	serverResult := make(chan error, 1)
