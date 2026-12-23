@@ -46,3 +46,7 @@ func AllEqual(expected error, actual error) bool {
 		return errors.Is(errs, expected)
 	}
 }
+
+// Unwrap preserves typed causes, including listener bind failures, across
+// nested component startup errors.
+func (e multiError) Unwrap() []error { return []error(e) }

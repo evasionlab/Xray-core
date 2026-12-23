@@ -12,7 +12,7 @@ import (
 
 func TestDiagnosticsPreserveCauses(t *testing.T) {
 	dns := &net.DNSError{IsNotFound: true}
-	err := retry.Timed(1, 0).On(func() error { return lookupFailure("example.invalid", dns) })
+	err := retry.Timed(1, 0).On(func() error { return &net.OpError{Op: "dial", Net: "tcp", Err: dns} })
 	var last interface{ LastAttempt() error }
 	if !errors.As(err, &last) || !errors.Is(last.LastAttempt(), dns) {
 		t.Fatal(err)

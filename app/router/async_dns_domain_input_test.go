@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/app/routing"
 )
 
 type domainInputContext struct {

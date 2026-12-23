@@ -7,18 +7,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/common/udpdiag"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestUDPIdleTimeoutPreservesOtherPolicyFields(t *testing.T) {
-	manager := policy.DefaultManager{}
+	manager := new(policy.Instance)
 	h := Handler{config: &Config{}, policyManager: manager}
 	baseline := manager.ForLevel(0)
 	if got := h.policy(net.Network_UDP); got != baseline {
@@ -35,18 +35,6 @@ func TestUDPIdleTimeoutPreservesOtherPolicyFields(t *testing.T) {
 	}
 }
 
-type udpIdleTestDialer struct {
-	conn stdnet.Conn
-}
-
-func (d udpIdleTestDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
-	return d.conn, nil
-}
-
-func (udpIdleTestDialer) DestIpAddress() net.IP { return nil }
-
-func (udpIdleTestDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
-
 func TestUDPIdleTimeoutClosesOnlyAfterTrafficStops(t *testing.T) {
 	loopback := &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1)}
 	peer, err := stdnet.ListenUDP("udp4", loopback)
@@ -54,28 +42,27 @@ func TestUDPIdleTimeoutClosesOnlyAfterTrafficStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	conn, err := stdnet.ListenUDP("udp4", loopback)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
 	peerAddr := peer.LocalAddr().(*stdnet.UDPAddr)
-	localAddr := conn.LocalAddr().(*stdnet.UDPAddr)
+	var localAddr *stdnet.UDPAddr
 	requestReader, requestWriter := pipe.New()
 	responseReader, responseWriter := pipe.New()
 	defer requestReader.Interrupt()
 	defer responseReader.Interrupt()
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
-		{Target: net.DestinationFromAddr(peerAddr)},
+		{Target: net.DestinationFromAddr(peerAddr), Gateway: net.LocalHostIP},
 	})
-	ctx = session.ContextWithTimeoutOnly(ctx, true)
-	h := Handler{config: &Config{UdpIdleTimeout: 1}, policyManager: policy.DefaultManager{}}
+	trace := new(udpdiag.Trace)
+	ctx = udpdiag.WithTrace(ctx, trace)
+	h := Handler{
+		config:        &Config{UdpIdleTimeout: 1},
+		policyManager: new(policy.Instance),
+		parent:        &proxyman.Handler{StreamSettings: new(internet.MemoryStreamConfig)},
+	}
 	group := portGroups[udpPortGroup(net.Port(peerAddr.Port))]
 	before := UDPRelayEnds()[group]["timer"]
 	done := make(chan error, 1)
 	go func() {
-		dialer := udpIdleTestDialer{&internet.PacketConnWrapper{PacketConn: conn, Dest: peerAddr}}
-		done <- h.Process(ctx, &transport.Link{Reader: requestReader, Writer: responseWriter}, dialer)
+		done <- h.Process(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
 	}()
 	for i := 0; i < 6; i++ {
 		time.Sleep(500 * time.Millisecond)
@@ -86,9 +73,27 @@ func TestUDPIdleTimeoutClosesOnlyAfterTrafficStops(t *testing.T) {
 			t.Fatal(err)
 		}
 		var data [1]byte
-		if n, _, err := peer.ReadFromUDP(data[:]); err != nil || n != 1 || data[0] != 1 {
+		n, source, err := peer.ReadFromUDP(data[:])
+		if err != nil || n != 1 || data[0] != 1 {
 			t.Fatalf("active UDP transfer failed at packet %d: %v", i, err)
 		}
+		if got := session.OutboundsFromContext(ctx)[0].EgressSourceSnapshot(); got != net.DestinationFromAddr(source) {
+			t.Fatalf("reported UDP egress = %v, observed %v", got, source)
+		}
+		if localAddr == nil {
+			localAddr = source
+		} else if localAddr.Port != source.Port {
+			t.Fatalf("outbound port changed while active: got %d, want %d", source.Port, localAddr.Port)
+		}
+		if _, err := peer.WriteToUDP([]byte{byte(i)}, source); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := responseReader.ReadMultiBufferTimeout(time.Second)
+		if err != nil || len(reply) != 1 || reply[0].Len() != 1 || reply[0].Bytes()[0] != byte(i) {
+			buf.ReleaseMulti(reply)
+			t.Fatalf("UDP reply failed at packet %d: %v", i, err)
+		}
+		buf.ReleaseMulti(reply)
 	}
 	select {
 	case <-done:
@@ -98,8 +103,8 @@ func TestUDPIdleTimeoutClosesOnlyAfterTrafficStops(t *testing.T) {
 	if got := UDPRelayEnds()[group]["timer"]; got != before+1 {
 		t.Fatalf("timer ends: got %d, want %d", got, before+1)
 	}
-	if _, err := conn.WriteToUDP([]byte{1}, peerAddr); !errors.Is(err, stdnet.ErrClosed) {
-		t.Fatalf("outbound socket was not closed: %v", err)
+	if got := trace.Result(); got != "timer" {
+		t.Fatalf("UDP trace = %q, want timer", got)
 	}
 	rebound, err := stdnet.ListenUDP("udp4", localAddr)
 	if err != nil {
@@ -131,5 +136,28 @@ func TestUDPInitialPortGroups(t *testing.T) {
 		if got := portGroups[udpPortGroup(port)]; got != want {
 			t.Fatalf("port %v grouped as %s", port, got)
 		}
+	}
+}
+
+func TestUDP3478RequestFailureWithoutTrace(t *testing.T) {
+	request, _ := pipe.New()
+	request.Interrupt()
+	response, output := pipe.New()
+	defer response.Interrupt()
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+		Target: net.UDPDestination(net.LocalHostIP, 3478), Gateway: net.LocalHostIP,
+	}})
+	h := Handler{
+		config:        &Config{},
+		policyManager: new(policy.Instance),
+		parent:        &proxyman.Handler{StreamSettings: new(internet.MemoryStreamConfig)},
+	}
+	before := UDP3478Details()
+	if err := h.Process(ctx, &buf.Link{Reader: request, Writer: output}); err == nil {
+		t.Fatal("expected interrupted request")
+	}
+	after := UDP3478Details()
+	if after["up_pipe"] != before["up_pipe"]+1 || after["down_pipe"] != before["down_pipe"] {
+		t.Fatalf("wrong direction for request failure: before=%v, after=%v", before, after)
 	}
 }

@@ -11,8 +11,8 @@ import (
 	corepolicy "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 type authObserver struct {
@@ -20,14 +20,13 @@ type authObserver struct {
 	proof string
 }
 
-func (*authObserver) Type() interface{} { return routing.DispatcherType() }
-func (*authObserver) Start() error      { return nil }
-func (*authObserver) Close() error      { return nil }
-func (*authObserver) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (*authObserver) Start() error { return nil }
+func (*authObserver) Close() error { return nil }
+func (*authObserver) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	panic("unexpected dispatch")
 }
 
-func (*authObserver) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*authObserver) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	panic("unexpected dispatch")
 }
 
@@ -52,7 +51,7 @@ func TestActualTrojanValidatorRejectDistinctFromProtocolFailure(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			validator := new(Validator)
+			validator := NewValidator(context.Background())
 			if scenario.installed {
 				account, e := (&Account{Password: "retained-password"}).AsAccount()
 				if e != nil {

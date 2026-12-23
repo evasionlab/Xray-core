@@ -4,7 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 )
 
 // Owned by one route selection, never by a matcher or a shared DNS job. Rules
@@ -17,6 +18,9 @@ type asyncDNSRouteWaitContext struct {
 }
 
 func asyncDNSConnectionContext(ctx routing.Context) context.Context {
+	if rc, ok := ctx.(*routing_session.Context); ok && rc.Ctx != nil {
+		return rc.Ctx
+	}
 	if source, ok := ctx.(interface{ GetRouteContext() context.Context }); ok {
 		if connection := source.GetRouteContext(); connection != nil {
 			return connection

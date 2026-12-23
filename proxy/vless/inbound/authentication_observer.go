@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless"
 )
 

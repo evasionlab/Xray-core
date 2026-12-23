@@ -32,7 +32,7 @@ func (o *rejected) InboundAuthenticationRejected(ctx context.Context, p, proof s
 
 func TestActualHeaderValidatorRejectionObserver(t *testing.T) {
 	id := uuid.New()
-	validator := new(vless.MemoryValidator)
+	validator := vless.NewMemoryValidator(t.Context())
 	o := new(rejected)
 	ctx := context.WithValue(context.Background(), struct{}{}, "socket")
 	wire := append([]byte{0}, id.Bytes()...)

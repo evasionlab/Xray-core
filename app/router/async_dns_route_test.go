@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 func asyncDNSRouteContext(domain string) *routing_session.Context {

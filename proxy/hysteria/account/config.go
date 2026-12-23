@@ -1,12 +1,13 @@
 package account
 
 import (
+	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/utils"
 
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
@@ -24,22 +25,15 @@ func (a *Account) AsAccount() (protocol.Account, error) {
 }
 
 type MemoryAccount struct {
-	Auth  string
-	VR    net.Port
-	grant *grant
-}
+	Auth string
+	VR   net.Port
 
-// A grant belongs to one enrollment. Route-specific account copies share its
-// lifetime. Re-adding an identical credential must not revive an old stream.
-type grant struct {
-	revoked  atomic.Bool
-	sessions map[*session]struct{} // protected by Validator.mu
+	Ctx    context.Context
+	Cancel context.CancelFunc
 }
-
-type session struct{ stop func() }
 
 func (a *MemoryAccount) IsCurrent() bool {
-	return a != nil && a.grant != nil && !a.grant.revoked.Load()
+	return a != nil && a.Ctx != nil && a.Ctx.Err() == nil
 }
 
 func (a *MemoryAccount) Equals(other protocol.Account) bool {
@@ -55,15 +49,20 @@ func (a *MemoryAccount) ToProto() proto.Message {
 	}
 }
 
+type session struct{ stop func() }
+
 type Validator struct {
-	byEmail sync.Map
-	users   sync.Map
-	ids     sync.Map
-	mu      sync.Mutex
+	byEmail utils.TypedSyncMap[string, *protocol.MemoryUser]
+	// Each enrollment has its own cancellation context, including route copies.
+	sessions map[context.Context]map[*session]struct{} // protected by mu
+	ctx      context.Context
+	users    utils.TypedSyncMap[string, *protocol.MemoryUser]
+	ids      utils.TypedSyncMap[uuid.UUID, *protocol.MemoryUser]
+	mu       sync.Mutex
 }
 
-func NewValidator() *Validator {
-	return &Validator{}
+func NewValidator(ctx context.Context) *Validator {
+	return &Validator{ctx: ctx, sessions: make(map[context.Context]map[*session]struct{})}
 }
 
 func (v *Validator) Add(user *protocol.MemoryUser) error {
@@ -82,22 +81,24 @@ func (v *Validator) Add(user *protocol.MemoryUser) error {
 	if v.Get(creds.Auth) != nil {
 		return errors.New("duplicate hysteria credential")
 	}
-	stored, account := *user, *creds
-	account.grant = &grant{}
-	stored.Account = &account
+	// A caller can re-use the same input after revocation. Never replace
+	// the cancellation context on a previously admitted stream.
+	stored, a := *user, *creds
+	stored.Account = &a
+	a.Ctx, a.Cancel = context.WithCancel(v.ctx)
 	if stored.Email != "" {
 		v.byEmail.Store(stored.Email, &stored)
 	}
-	v.users.Store(account.Auth, &stored)
-	if id, err := uuid.Parse(account.Auth); err == nil {
-		id[6], id[7] = 0, 0
+	v.users.Store(a.Auth, &stored)
+	if id, err := uuid.Parse(a.Auth); err == nil {
+		id[6] = 0
+		id[7] = 0
 		v.ids.Store(id, &stored)
 	}
 	return nil
 }
 
-// Attach publishes the close callback under the same lock as lookup and
-// deletion. Only an authenticated QUIC connection owns a registration.
+// Attach registers the QUIC connection under the same lock as deletion.
 func (v *Validator) Attach(auth string, stop func()) (*protocol.MemoryUser, func()) {
 	if stop == nil {
 		return nil, nil
@@ -105,60 +106,64 @@ func (v *Validator) Attach(auth string, stop func()) (*protocol.MemoryUser, func
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	user := v.Get(auth)
-	if user == nil {
+	if user == nil || !user.Account.(*MemoryAccount).IsCurrent() {
 		return nil, nil
 	}
-	g := user.Account.(*MemoryAccount).grant
-	if g.sessions == nil {
-		g.sessions = make(map[*session]struct{})
+	ctx := user.Account.(*MemoryAccount).Ctx
+	if v.sessions[ctx] == nil {
+		v.sessions[ctx] = make(map[*session]struct{})
 	}
 	item := &session{stop: stop}
-	g.sessions[item] = struct{}{}
+	v.sessions[ctx][item] = struct{}{}
 	return user, func() {
 		v.mu.Lock()
-		delete(g.sessions, item)
+		delete(v.sessions[ctx], item)
+		if len(v.sessions[ctx]) == 0 {
+			delete(v.sessions, ctx)
+		}
 		v.mu.Unlock()
 	}
 }
 
-func (v *Validator) DelByEmail(email string) error {
+func (v *Validator) DelByEmail(email string) (err error) {
+	var pending map[*session]struct{}
 	v.mu.Lock()
-	user := v.GetByEmail(email)
-	if user == nil {
-		v.mu.Unlock()
-		return nil
+	if user := v.GetByEmail(email); user != nil {
+		a := user.Account.(*MemoryAccount)
+		auth := a.Auth
+		v.byEmail.Delete(email)
+		v.users.Delete(auth)
+		if id, err := uuid.Parse(auth); err == nil {
+			id[6] = 0
+			id[7] = 0
+			v.ids.Delete(id)
+		}
+		a.Cancel()
+		pending = v.sessions[a.Ctx]
+		delete(v.sessions, a.Ctx)
 	}
-	creds := user.Account.(*MemoryAccount)
-	g := creds.grant
-	g.revoked.Store(true)
-	v.byEmail.Delete(email)
-	v.users.Delete(creds.Auth)
-	if id, err := uuid.Parse(creds.Auth); err == nil {
-		id[6], id[7] = 0, 0
-		v.ids.Delete(id)
-	}
-	pending := g.sessions
-	g.sessions = nil
 	v.mu.Unlock()
-	// QUIC shutdown may synchronously trigger cleanup. Never hold mu here.
+	// Close may synchronously trigger cleanup. Never hold mu here.
 	for item := range pending {
 		item.stop()
 	}
-	return nil
+	return
 }
 
 func (v *Validator) Get(auth string) (user *protocol.MemoryUser) {
 	if id, err := uuid.Parse(auth); err == nil {
 		if user = v.GetByID(id); user != nil {
 			VR := net.PortFromBytes(id[6:8])
-			if user.Account.(*MemoryAccount).VR != VR {
+			orig := user.Account.(*MemoryAccount)
+			if orig.VR != VR {
 				user = &protocol.MemoryUser{
 					Email: user.Email,
 					Level: user.Level,
 					Account: &MemoryAccount{
-						Auth:  auth,
-						grant: user.Account.(*MemoryAccount).grant,
-						VR:    VR,
+						Auth:   auth,
+						VR:     VR,
+						Ctx:    orig.Ctx,
+						Cancel: orig.Cancel,
 					},
 				}
 			}
@@ -166,7 +171,7 @@ func (v *Validator) Get(auth string) (user *protocol.MemoryUser) {
 		return
 	}
 	if value, ok := v.users.Load(auth); ok {
-		user = value.(*protocol.MemoryUser)
+		user = value
 	}
 	return
 }
@@ -175,21 +180,19 @@ func (v *Validator) GetByID(id uuid.UUID) (user *protocol.MemoryUser) {
 	id[6] = 0
 	id[7] = 0
 	if value, ok := v.ids.Load(id); ok {
-		user = value.(*protocol.MemoryUser)
+		user = value
 	}
 	return
 }
 
 func (v *Validator) GetByEmail(email string) (user *protocol.MemoryUser) {
 	if email != "" {
-		if entry, ok := v.byEmail.Load(email); ok {
-			return entry.(*protocol.MemoryUser)
-		}
-		return nil
+		user, _ = v.byEmail.Load(email)
+		return
 	}
-	v.users.Range(func(key, value any) bool {
-		if value.(*protocol.MemoryUser).Email == email {
-			user = value.(*protocol.MemoryUser)
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
+		if value.Email == email {
+			user = value
 			return false
 		}
 		return true
@@ -198,15 +201,15 @@ func (v *Validator) GetByEmail(email string) (user *protocol.MemoryUser) {
 }
 
 func (v *Validator) GetAll() (users []*protocol.MemoryUser) {
-	v.users.Range(func(key, value any) bool {
-		users = append(users, value.(*protocol.MemoryUser))
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
+		users = append(users, value)
 		return true
 	})
 	return
 }
 
 func (v *Validator) GetCount() (count int64) {
-	v.users.Range(func(key, value any) bool {
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
 		count++
 		return true
 	})
@@ -214,7 +217,7 @@ func (v *Validator) GetCount() (count int64) {
 }
 
 func (v *Validator) NotEmpty() (not_empty bool) {
-	v.users.Range(func(key, value any) bool {
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
 		not_empty = true
 		return false
 	})

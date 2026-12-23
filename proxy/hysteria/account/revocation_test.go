@@ -13,7 +13,7 @@ func testGrant(email, auth string) *protocol.MemoryUser {
 }
 
 func TestHysteriaSessionGeneration(t *testing.T) {
-	v := NewValidator()
+	v := NewValidator(t.Context())
 	u := testGrant("target", "81000000-0000-4000-8000-000000000001")
 	b := testGrant("sibling", "control")
 	if u.Account.(*MemoryAccount).IsCurrent() {
@@ -68,7 +68,7 @@ func TestHysteriaSessionGeneration(t *testing.T) {
 
 func TestHysteriaAttachRevoke(t *testing.T) {
 	for range 200 {
-		v := NewValidator()
+		v := NewValidator(t.Context())
 		if err := v.Add(testGrant("target", "test")); err != nil {
 			t.Fatal(err)
 		}
