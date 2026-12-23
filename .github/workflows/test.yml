@@ -110,7 +110,7 @@ jobs:
         run: echo "Native Windows/macOS checks are not run by Linux CI. No self-hosted Windows/macOS hosts are configured." >> "$GITHUB_STEP_SUMMARY"
 
   runtime-interfaces:
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     permissions:
