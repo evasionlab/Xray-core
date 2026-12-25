@@ -21,6 +21,14 @@ func (r *Reader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error
 	return r.pipe.ReadMultiBufferTimeout(d)
 }
 
+// ObservePressure installs an observer for the first full write per wait.
+// Both callbacks run outside the pipe lock.
+func (r *Reader) ObservePressure(begin func() func()) {
+	r.pipe.Lock()
+	defer r.pipe.Unlock()
+	r.pipe.beginWait = begin
+}
+
 // Interrupt implements common.Interruptible.
 func (r *Reader) Interrupt() {
 	r.pipe.Interrupt()

@@ -220,6 +220,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 					detach = "unknown"
 				}
 			}
+			x.trace.SetDetached(true)
 			x.Status = Initializing
 			XUDPManager.Unlock()
 			x.Mux.Close(false) // detach from previous Mux
@@ -256,6 +257,9 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 				return err // it will break the whole Mux connection
 			}
 			xudpEvents.created.Add(1)
+			if r, ok := link.Reader.(*pipe.Reader); ok {
+				r.ObservePressure(x.trace.BeginWait)
+			}
 			link.Writer.WriteMultiBuffer(mb) // it's meaningless to test a new pipe
 			x.Mux = &Session{
 				input:  link.Reader,
@@ -271,6 +275,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			transferType: protocol.TransferTypePacket,
 			XUDP:         x,
 		}
+		x.trace.SetDetached(false)
 		x.Status = Active
 		if !w.sessionManager.Add(x.Mux) {
 			x.Mux.Close(false)

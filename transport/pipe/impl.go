@@ -36,6 +36,7 @@ type pipe struct {
 	writeSignal *signal.Notifier
 	done        *done.Instance
 	errChan     chan error
+	beginWait   func() func()
 	option      pipeOption
 	state       state
 }
@@ -146,7 +147,7 @@ func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		return nil
 	}
 
-	for {
+	for first := true; ; first = false {
 		err := p.writeMultiBufferInternal(mb)
 		if err == nil {
 			p.readSignal.Signal()
@@ -157,6 +158,16 @@ func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if p.option.discardOverflow {
 				buf.ReleaseMulti(mb)
 				return nil
+			}
+			if first {
+				p.Lock()
+				begin := p.beginWait
+				p.Unlock()
+				if begin != nil {
+					if finish := begin(); finish != nil {
+						defer finish()
+					}
+				}
 			}
 			select {
 			case <-p.writeSignal.Wait():
