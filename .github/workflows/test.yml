@@ -137,3 +137,25 @@ jobs:
         env:
           CGO_ENABLED: '1'
         run: go test -count=1 -race ./app/dispatcher ./common/errors ./app/routing ./proxy/vless/inbound ./proxy/trojan ./common/buf ./proxy/vless/multiplex ./common/pipe ./proxy/freedom ./proxy/vless/encoding
+
+  udp-pressure:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/udp-pressure-native-20261225'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify UDP pressure and socket accounting on Linux
+        run: |
+          set -eu
+          go test -tags udplab -v -count=3 -run '^TestLinuxSocketPressure$' ./common/udpdiag
+          go test -race -count=1 ./proxy/vless/multiplex ./common/udpdiag ./proxy/freedom ./common/pipe
+          go mod verify
+          git diff --exit-code -- go.mod go.sum

@@ -217,8 +217,17 @@ func (x *inboundFlow) expire() {
 func (w *flowOutput) WriteMultiBuffer(data buf.MultiBuffer) error {
 	x := w.inboundFlow
 	x.access.Lock()
+	full := func() bool { return x.responseErr == nil && x.limit >= 0 && x.response.Len() > x.limit }
+	if x.telemetry != nil && full() {
+		// Never hold flow or carrier locks across socket sampling.
+		x.access.Unlock()
+		if finish := x.telemetry.trace.BeginWait(); finish != nil {
+			defer finish()
+		}
+		x.access.Lock()
+	}
 	defer x.access.Unlock()
-	for x.responseErr == nil && x.limit >= 0 && x.response.Len() > x.limit {
+	for full() {
 		x.responseWake.Wait()
 	}
 	if x.responseErr != nil {
@@ -371,6 +380,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		}
 		XUDPManager.Map[meta.GlobalID] = x
 		x.binding, x.Expire = s, time.Time{}
+		x.telemetry.trace.SetDetached(false)
 		detach := x.telemetry.detach
 		w.Lock()
 		w.scheduleLocked(s)

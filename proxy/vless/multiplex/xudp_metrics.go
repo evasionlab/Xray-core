@@ -26,7 +26,7 @@ func (x *inboundFlow) countDispatchLocked() {
 // XUDPEvents snapshots process totals for UDP mux sessions. Events can
 // overlap: a failed handoff can be followed by a fresh dispatch.
 func XUDPEvents() map[string]uint64 {
-	return map[string]uint64{
+	out := map[string]uint64{
 		"dispatched":   xudpEvents.created.Load(),
 		"reused":       xudpEvents.reused.Load(),
 		"reuse_failed": xudpEvents.writeFailed.Load(),
@@ -34,6 +34,8 @@ func XUDPEvents() map[string]uint64 {
 		"no_id":        xudpEvents.noID.Load(),
 		"expired":      xudpEvents.expired.Load(),
 	}
+	udpdiag.AddWaitEvents(out)
+	return out
 }
 
 // Handoff buckets are separate marginal counts, not a Cartesian product.
