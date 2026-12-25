@@ -522,6 +522,9 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 			reader = buf.NewReader(conn)
 		} else {
 			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, destination)
+			if packet, ok := reader.(*PacketReader); ok && trace != nil {
+				trace.TrackSocket(packet.PacketConn)
+			}
 		}
 		if err := buf.Copy(reader, output, buf.UpdateActivity(trace.Direction(activity, true))); err != nil {
 			return errors.New("failed to process response").Base(transferFailure(err, false, destination.Network))
