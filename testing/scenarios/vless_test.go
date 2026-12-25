@@ -447,26 +447,8 @@ func realityTarget(t *testing.T) string {
 	return target.Listener.Addr().String()
 }
 
-func TestVlessXtlsVisionReality(t *testing.T) {
-	t.Parallel()
-	tcpServer := tcp.Server{
-		MsgProcessor: xor,
-	}
-	dest, err := tcpServer.Start()
-	common.Must(err)
-	defer tcpServer.Close()
-
-	target := realityTarget(t)
-	const serverName = "example.com"
-
-	userID := protocol.NewID(uuid.New())
-	serverPort := pickPort(t)
-	privateKey, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
-	publicKey, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
-	shortIds := make([][]byte, 1)
-	shortIds[0] = make([]byte, 8)
-	hex.Decode(shortIds[0], []byte("0123456789abcdef"))
-	serverConfig := &core.Config{
+func visionRealityServer(target, serverName string, userID *protocol.ID, serverPort net.Port, privateKey []byte, shortIds [][]byte) *core.Config {
+	return &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
 				ErrorLogLevel: clog.Severity_Debug,
@@ -513,6 +495,28 @@ func TestVlessXtlsVisionReality(t *testing.T) {
 			},
 		},
 	}
+}
+
+func TestVlessXtlsVisionReality(t *testing.T) {
+	t.Parallel()
+	tcpServer := tcp.Server{
+		MsgProcessor: xor,
+	}
+	dest, err := tcpServer.Start()
+	common.Must(err)
+	defer tcpServer.Close()
+
+	target := realityTarget(t)
+	const serverName = "example.com"
+
+	userID := protocol.NewID(uuid.New())
+	serverPort := pickPort(t)
+	privateKey, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
+	publicKey, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
+	shortIds := make([][]byte, 1)
+	shortIds[0] = make([]byte, 8)
+	hex.Decode(shortIds[0], []byte("0123456789abcdef"))
+	serverConfig := visionRealityServer(target, serverName, userID, serverPort, privateKey, shortIds)
 
 	clientPort := pickPort(t)
 	clientConfig := &core.Config{

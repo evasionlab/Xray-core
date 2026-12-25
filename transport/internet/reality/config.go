@@ -3,18 +3,23 @@ package reality
 import (
 	"context"
 	"crypto/ecdh"
-	"crypto/mldsa"
 	"io"
 	"net"
 	"os"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
 func (c *Config) GetREALITYConfig() *reality.Config {
+	// Retain the Core constructor validation before the byte-oriented API.
+	privateKey, err := ecdh.X25519().NewPrivateKey(c.PrivateKey)
+	if err != nil {
+		panic(err)
+	}
 	var dialer net.Dialer
 	config := &reality.Config{
 		DialContext: dialer.DialContext,
@@ -24,6 +29,7 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 		Dest: c.Dest,
 		Xver: byte(c.Xver),
 
+		PrivateKey:   privateKey.Bytes(),
 		MinClientVer: c.MinClientVer,
 		MaxClientVer: c.MaxClientVer,
 		MaxTimeDiff:  time.Duration(c.MaxTimeDiff) * time.Millisecond,
@@ -34,14 +40,12 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 
 		KeyLogWriter: KeyLogWriterFromConfig(c),
 	}
-	var err error
-	if config.PrivateKey, err = ecdh.X25519().NewPrivateKey(c.PrivateKey); err != nil {
-		panic(err)
-	}
 	if c.Mldsa65Seed != nil {
-		if config.Mldsa65Key, err = mldsa.NewPrivateKey(mldsa.MLDSA65(), c.Mldsa65Seed); err != nil {
-			panic(err)
+		if len(c.Mldsa65Seed) != mldsa65.SeedSize {
+			panic("invalid ML-DSA-65 seed length")
 		}
+		_, key := mldsa65.NewKeyFromSeed((*[mldsa65.SeedSize]byte)(c.Mldsa65Seed))
+		config.Mldsa65Key = key.Bytes()
 	}
 	if c.LimitFallbackUpload != nil {
 		config.LimitFallbackUpload.AfterBytes = c.LimitFallbackUpload.AfterBytes
