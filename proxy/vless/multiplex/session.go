@@ -176,6 +176,9 @@ func (s *Session) closeLocked(x *inboundFlow, failed, local bool, reason string)
 		}
 		if x != nil && x.binding == s {
 			x.binding = nil
+			if x.telemetry != nil {
+				x.telemetry.trace.SetDetached(true)
+			}
 			if x.GlobalID == [8]byte{} {
 				if x.requestErr == nil {
 					x.requestErr = io.EOF

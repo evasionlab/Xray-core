@@ -217,6 +217,13 @@ func (x *inboundFlow) expire() {
 func (w *flowOutput) WriteMultiBuffer(data buf.MultiBuffer) error {
 	x := w.inboundFlow
 	x.access.Lock()
+	// Only observe a writer already facing a full queue. Preserve the
+	// original lock and condition wait. The final sample runs after unlock.
+	if x.telemetry != nil && x.responseErr == nil && x.limit >= 0 && x.response.Len() > x.limit {
+		if finish := x.telemetry.trace.BeginWait(); finish != nil {
+			defer finish()
+		}
+	}
 	defer x.access.Unlock()
 	for x.responseErr == nil && x.limit >= 0 && x.response.Len() > x.limit {
 		x.responseWake.Wait()
@@ -371,6 +378,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		}
 		XUDPManager.Map[meta.GlobalID] = x
 		x.binding, x.Expire = s, time.Time{}
+		x.telemetry.trace.SetDetached(false)
 		detach := x.telemetry.detach
 		w.Lock()
 		w.scheduleLocked(s)
