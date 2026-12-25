@@ -46,6 +46,8 @@ func ServerWithHandshakeBudget(ctx context.Context, c net.Conn, config *gorealit
 // Clone through the library to avoid copying its session-ticket mutex/state.
 func configWithDialBudget(ctx context.Context, config *goreality.Config, deadline time.Time) *goreality.Config {
 	connectionConfig := config.Clone()
+	// The deployed REALITY release omits this immutable field in Clone.
+	connectionConfig.Mldsa65Key = config.Mldsa65Key
 	connectionConfig.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
 		dialContext, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()

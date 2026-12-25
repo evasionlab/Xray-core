@@ -6,7 +6,6 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	goreality "github.com/xtls/reality"
 	xnet "github.com/xtls/xray-core/common/net"
 )
@@ -145,7 +145,7 @@ func testTLSBackend(t *testing.T) (string, *ecdh.PrivateKey) {
 }
 
 func serverConfig(address string, private *ecdh.PrivateKey) *goreality.Config {
-	return &goreality.Config{Type: "tcp", Dest: address, DialContext: (&net.Dialer{}).DialContext, PrivateKey: private, ServerNames: map[string]bool{"fallback.test": true}, ShortIds: map[[8]byte]bool{{}: true}, SessionTicketsDisabled: true}
+	return &goreality.Config{Type: "tcp", Dest: address, DialContext: (&net.Dialer{}).DialContext, PrivateKey: private.Bytes(), ServerNames: map[string]bool{"fallback.test": true}, ShortIds: map[[8]byte]bool{{}: true}, SessionTicketsDisabled: true}
 }
 
 func TestServerPreservesLongLivedTLSFallback(t *testing.T) {
@@ -266,15 +266,15 @@ func TestServerBoundsCamouflageDialByRemainingBudget(t *testing.T) {
 func TestConfigWithDialBudgetPreservesREALITYConfiguration(t *testing.T) {
 	_, key := testTLSBackend(t)
 	original := serverConfig("camouflage.test:443", key)
-	mlKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	_, mlKey, err := mldsa65.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	original.Mldsa65Key = mlKey
+	original.Mldsa65Key = mlKey.Bytes()
 	original.LimitFallbackUpload = goreality.LimitFallback{AfterBytes: 64, BytesPerSec: 128, BurstBytesPerSec: 256}
 	original.LimitFallbackDownload = goreality.LimitFallback{AfterBytes: 128, BytesPerSec: 256, BurstBytesPerSec: 512}
 	clone := configWithDialBudget(context.Background(), original, time.Now().Add(time.Second))
-	if clone == original || clone.Dest != original.Dest || clone.Type != original.Type || clone.PrivateKey != original.PrivateKey || clone.Mldsa65Key != original.Mldsa65Key || !clone.ServerNames["fallback.test"] || !clone.ShortIds[[8]byte{}] || clone.LimitFallbackUpload != original.LimitFallbackUpload || clone.LimitFallbackDownload != original.LimitFallbackDownload {
+	if clone == original || clone.Dest != original.Dest || clone.Type != original.Type || !bytes.Equal(clone.PrivateKey, original.PrivateKey) || !bytes.Equal(clone.Mldsa65Key, original.Mldsa65Key) || !clone.ServerNames["fallback.test"] || !clone.ShortIds[[8]byte{}] || clone.LimitFallbackUpload != original.LimitFallbackUpload || clone.LimitFallbackDownload != original.LimitFallbackDownload {
 		t.Fatal("per-connection configuration lost REALITY authority or fallback settings")
 	}
 }
