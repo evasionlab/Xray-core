@@ -15,7 +15,29 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+// CloseServerSession terminates the authenticated QUIC peer that owns an
+// already captured inbound. Ordinary Close must only end its stream or UDP ID.
+// No credential lookup: a concurrent reconnect has a different QUIC owner.
+func CloseServerSession(c net.Conn) error {
+	var peer *quic.Conn
+	switch v := c.(type) {
+	case *InterConn:
+		if v != nil {
+			peer = v.server
+		}
+	case *interConn:
+		if v != nil {
+			peer = v.server
+		}
+	}
+	if peer == nil {
+		return errors.New("missing server Hysteria session")
+	}
+	return peer.CloseWithError(closeErrCodeOK, "")
+}
+
 type interConn struct {
+	server *quic.Conn
 	stream *quic.Stream
 	local  net.Addr
 	remote net.Addr
@@ -83,6 +105,7 @@ func (c *interConn) SetWriteDeadline(t time.Time) error {
 }
 
 type InterConn struct {
+	server *quic.Conn
 	local  net.Addr
 	remote net.Addr
 
@@ -270,6 +293,7 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 	udpConn, ok = m.m[id]
 	if !ok {
 		udpConn = &InterConn{
+			server: m.conn,
 			local:  m.conn.LocalAddr(),
 			remote: m.conn.RemoteAddr(),
 

@@ -147,6 +147,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 		}
 
 		h.addConn(ContextWithUser(h.ctx, user), &interConn{
+			server: h.conn,
 			stream: stream,
 			local:  h.conn.LocalAddr(),
 			remote: h.conn.RemoteAddr(),
